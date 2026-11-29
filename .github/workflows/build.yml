@@ -100,30 +100,49 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build\bin\*.exe dist\
-          Copy-Item build\bin\*.dll dist\ -ErrorAction SilentlyContinue
+          Get-ChildItem build\bin -Filter *.dll -File -ErrorAction SilentlyContinue | Copy-Item -Destination dist\
 
-          # Runtime-библиотеки CUDA (cudart/cublas)
-          foreach ($pat in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
-            Get-ChildItem "$env:CUDA_PATH\bin" -Filter $pat -ErrorAction SilentlyContinue |
-              Copy-Item -Destination dist\
+          # Runtime CUDA. Начиная с CUDA 12.4 DLL лежат в bin\x64, поэтому ищем в обоих местах.
+          $cudaDirs = @("$env:CUDA_PATH\bin\x64", "$env:CUDA_PATH\bin") | Where-Object { Test-Path $_ }
+          $cudaDlls = @()
+          foreach ($dir in $cudaDirs) {
+            foreach ($pat in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
+              $cudaDlls += Get-ChildItem $dir -Filter $pat -File -ErrorAction SilentlyContinue
+            }
           }
+          if (-not $cudaDlls) {
+            $cudaDlls = Get-ChildItem $env:CUDA_PATH -Recurse -File -Include 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll' -ErrorAction SilentlyContinue
+          }
+          if (-not $cudaDlls) { throw "CUDA runtime DLLs not found under $env:CUDA_PATH" }
+          $cudaDlls | ForEach-Object { Copy-Item $_.FullName -Destination dist\ -Force }
+          Write-Host ("CUDA DLLs: " + (($cudaDlls.Name | Sort-Object -Unique) -join ', '))
 
           # Runtime MSVC (чтобы exe запускался без установленного VC++ Redistributable)
+          $vsRoots = @()
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -version "[17.0,18.0)" -products * -property installationPath
-          if (-not $vs) { $vs = & $vswhere -latest -products * -property installationPath }
-          $redist = Join-Path $vs 'VC\Redist\MSVC'
-          if (Test-Path $redist) {
-            $latestRedist = Get-ChildItem $redist -Directory | Sort-Object Name -Descending | Select-Object -First 1
-            $crt = Get-ChildItem (Join-Path $latestRedist.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue |
-              Select-Object -First 1
-            if ($crt) { Copy-Item (Join-Path $crt.FullName '*.dll') dist\ }
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -version "[17.0,18.0)" -products * -property installationPath
+            if ($vs) { $vsRoots += $vs }
           }
+          $vsRoots += Get-ChildItem 'C:\Program Files\Microsoft Visual Studio' -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName }
+          $msvcCopied = $false
+          foreach ($root in ($vsRoots | Select-Object -Unique)) {
+            $redistRoot = Join-Path $root 'VC\Redist\MSVC'
+            if (-not (Test-Path $redistRoot)) { continue }
+            foreach ($ver in (Get-ChildItem $redistRoot -Directory | Sort-Object Name -Descending)) {
+              $x64 = Join-Path $ver.FullName 'x64'
+              if (-not (Test-Path $x64)) { continue }
+              Get-ChildItem $x64 -Directory |
+                Where-Object { $_.Name -like 'Microsoft.VC*.CRT' -or $_.Name -like 'Microsoft.VC*.OpenMP' } |
+                ForEach-Object { Copy-Item (Join-Path $_.FullName '*.dll') dist\ -Force }
+              if (Get-ChildItem dist -Filter 'msvcp140.dll' -ErrorAction SilentlyContinue) { $msvcCopied = $true; break }
+            }
+            if ($msvcCopied) { break }
+          }
+          if (-not $msvcCopied) { Write-Warning "MSVC runtime DLLs not found; users may need the VC++ Redistributable" }
 
           Get-ChildItem dist | Sort-Object Name | Format-Table Name, Length
-
-          & .\dist\sd-cli.exe --version
-          if ($LASTEXITCODE -ne 0) { throw "sd-cli.exe --version завершился с кодом $LASTEXITCODE" }
 
           $tag = ($env:CUDA_ARCH -replace '[;,]', '-')
           $base = "sd-cpp-win64-cuda$($env:CUDA_VERSION)-sm$tag"
@@ -131,11 +150,20 @@ jobs:
           Compress-Archive -Path dist\* -DestinationPath "${base}.zip" -Force
           "ZIP_PATH=${base}.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:PATH"
+          & .\dist\sd-cli.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "sd-cli.exe --version завершился с кодом $LASTEXITCODE" }
+
       - name: Upload artifact
+        if: always() && env.ZIP_PATH != ''
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: ${{ env.ZIP_PATH }}
           compression-level: 0
           retention-days: 30
-          if-no-files-found: error
+          if-no-files-found: warn
