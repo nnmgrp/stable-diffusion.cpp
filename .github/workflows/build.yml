@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       cuda_version:
-        description: "CUDA toolkit: 13.2.0 (latest) | 13.0.0 | 12.9.0 | 12.8.0"
+        description: "CUDA toolkit: 13.3.1 (latest available) | 13.2.0 | 12.9.2 | 12.8.0"
         type: string
-        default: "13.2.0"
+        default: "13.3.1"
       cuda_arch:
         description: "GPU archs, ';' separated: 75=Turing, 80=A100, 86=RTX30, 89=RTX40, 120=RTX50"
         type: string
@@ -38,7 +38,8 @@ jobs:
         id: cuda
         shell: pwsh
         run: |
-          $major = ($env:CUDA_VERSION -split '\.')[0]
+          $want = $env:CUDA_VERSION
+          $mm = ($want -split '\.')[0..1] -join '.'
           $roots = @()
           if ($env:CUDA_PATH) { $roots += $env:CUDA_PATH }
           $roots += Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory -ErrorAction SilentlyContinue |
@@ -48,14 +49,14 @@ jobs:
             $nvcc = Join-Path $root 'bin\nvcc.exe'
             if (-not (Test-Path $nvcc)) { continue }
             $out = (& $nvcc --version) -join "`n"
-            if ($out -match "release\s+$([regex]::Escape($major))\.") { $found = $root; break }
+            if ($out -match "release\s+$([regex]::Escape($mm))(\s|,|$)") { $found = $root; break }
           }
           if ($found) {
             Write-Host "Использую предустановленную CUDA: $found"
             "CUDA_PATH=$found" | Out-File -FilePath $env:GITHUB_ENV -Append
             "$found\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
           } else {
-            Write-Host "CUDA $major.x не найдена — будет установлена"
+            Write-Host "CUDA $mm не найдена — будет установлена"
           }
           "present=$(([bool]$found).ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
@@ -66,33 +67,26 @@ jobs:
           cuda: ${{ inputs.cuda_version }}
           method: network
 
-      - name: MSVC x64 environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Версии тулчейна
-        shell: pwsh
+      # windows-latest теперь несёт VS 2026 (MSVC 19.52), на котором cudafe++ падает.
+      # CUDA 13.x официально поддерживает MSVC 193x (VS 2022 17.x), поэтому собираем им.
+      - name: Configure & build (VS 2022 + CUDA)
+        shell: cmd
         run: |
-          nvcc --version
-          cmake --version
-          ninja --version
-          Write-Host "CUDA_PATH=$env:CUDA_PATH"
-          Write-Host "CUDA_ARCH=$env:CUDA_ARCH"
-
-      - name: Configure
-        shell: pwsh
-        run: |
-          cmake -S . -B build -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DSD_CUDA=ON `
-            -DSD_BUILD_EXAMPLES=ON `
-            -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCH" `
-            -DCMAKE_CUDA_FLAGS=--allow-unsupported-compiler
-
-      - name: Build
-        shell: pwsh
-        run: cmake --build build --parallel $env:NUMBER_OF_PROCESSORS
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          set "VSDIR="
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -version "[17.0,18.0)" -products * -property installationPath`) do set "VSDIR=%%i"
+          if not defined VSDIR (
+            echo Visual Studio 2022 not found, falling back to the latest Visual Studio
+            for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VSDIR=%%i"
+          )
+          if not defined VSDIR exit /b 1
+          echo Using Visual Studio: %VSDIR%
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          nvcc --version || exit /b 1
+          cmake --version || exit /b 1
+          ninja --version || exit /b 1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_CUDA=ON -DSD_BUILD_EXAMPLES=ON -DCMAKE_CUDA_ARCHITECTURES="%CUDA_ARCH%" -DCMAKE_CUDA_FLAGS=--allow-unsupported-compiler || exit /b 1
+          cmake --build build --parallel %NUMBER_OF_PROCESSORS% || exit /b 1
 
       - name: Собрать дистрибутив
         shell: pwsh
@@ -110,15 +104,14 @@ jobs:
 
           # Runtime MSVC (чтобы exe запускался без установленного VC++ Redistributable)
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path $vswhere) {
-            $vs = & $vswhere -latest -products * -property installationPath
-            $redist = Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC') -Directory -ErrorAction SilentlyContinue |
-              Sort-Object Name -Descending | Select-Object -First 1
-            if ($redist) {
-              $crt = Get-ChildItem (Join-Path $redist.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue |
-                Select-Object -First 1
-              if ($crt) { Copy-Item (Join-Path $crt.FullName '*.dll') dist\ }
-            }
+          $vs = & $vswhere -latest -version "[17.0,18.0)" -products * -property installationPath
+          if (-not $vs) { $vs = & $vswhere -latest -products * -property installationPath }
+          $redist = Join-Path $vs 'VC\Redist\MSVC'
+          if (Test-Path $redist) {
+            $latestRedist = Get-ChildItem $redist -Directory | Sort-Object Name -Descending | Select-Object -First 1
+            $crt = Get-ChildItem (Join-Path $latestRedist.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($crt) { Copy-Item (Join-Path $crt.FullName '*.dll') dist\ }
           }
 
           Get-ChildItem dist | Sort-Object Name | Format-Table Name, Length
