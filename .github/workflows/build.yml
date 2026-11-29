@@ -80,12 +80,14 @@ jobs:
           set "VSDIR="
           for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -version "[17.0,18.0)" -products * -property installationPath`) do set "VSDIR=%%i"
           if not defined VSDIR (
-            echo Visual Studio 2022 not found, falling back to the latest Visual Studio
-            for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VSDIR=%%i"
+            echo ERROR: Visual Studio 2022 not found on this runner.
+            echo CUDA 13.x cannot build with the VS 2026 toolchain: nvcc cudafe++ crashes with ACCESS_VIOLATION.
+            echo Use a runner image that still ships VS 2022, for example windows-2022.
+            exit /b 1
           )
-          if not defined VSDIR exit /b 1
           echo Using Visual Studio: %VSDIR%
           call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl 2>&1 | findstr /C:"Version"
           nvcc --version || exit /b 1
           cmake --version || exit /b 1
           ninja --version || exit /b 1
