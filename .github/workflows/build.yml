@@ -73,19 +73,40 @@ jobs:
 
       # windows-2022 несёт VS 2022 (MSVC 14.44) — его поддерживает CUDA 13.x.
       # На windows-latest (VS 2026, MSVC 19.52) nvcc падает с ACCESS_VIOLATION в cudafe++.
+      # Поиск VS делаем в PowerShell: в cmd вызов vswhere внутри for /f с кавычками
+      # ломается и даёт пустой результат даже при установленном VS.
+      - name: Найти Visual Studio 2022
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @()
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $candidates += & $vswhere -latest -version "[17.0,18.0)" -products * -property installationPath
+          }
+          foreach ($root in 'C:\Program Files\Microsoft Visual Studio\2022',
+                            'C:\Program Files (x86)\Microsoft Visual Studio\2019') {
+            if (Test-Path $root) {
+              $candidates += Get-ChildItem $root -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -ne 'Installer' } | ForEach-Object { $_.FullName }
+            }
+          }
+          $vs = $candidates |
+            Where-Object { $_ -and (Test-Path (Join-Path $_ 'VC\Auxiliary\Build\vcvars64.bat')) } |
+            Select-Object -First 1
+          if (-not $vs) {
+            throw "Visual Studio 2022/2019 с vcvars64.bat не найден на этом раннере. CUDA 13.x не собирается тулчейном VS 2026 (nvcc cudafe++ падает с ACCESS_VIOLATION). Нужен образ, где ещё есть VS 2022, например windows-2022."
+          }
+          Write-Host "Using Visual Studio: $vs"
+          "VSDIR=$vs" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Configure & build (VS 2022 + CUDA)
         shell: cmd
         run: |
-          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-          set "VSDIR="
-          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -version "[17.0,18.0)" -products * -property installationPath`) do set "VSDIR=%%i"
           if not defined VSDIR (
-            echo ERROR: Visual Studio 2022 not found on this runner.
-            echo CUDA 13.x cannot build with the VS 2026 toolchain: nvcc cudafe++ crashes with ACCESS_VIOLATION.
-            echo Use a runner image that still ships VS 2022, for example windows-2022.
+            echo ERROR: VSDIR is not set, the "Найти Visual Studio 2022" step failed.
             exit /b 1
           )
-          echo Using Visual Studio: %VSDIR%
           call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           cl 2>&1 | findstr /C:"Version"
           nvcc --version || exit /b 1
