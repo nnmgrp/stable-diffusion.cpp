@@ -2,6 +2,7 @@ name: probe-vs
 
 on:
   workflow_dispatch:
+  push:
 
 jobs:
   probe:
