@@ -3,6 +3,10 @@ name: build-windows-cuda
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: "Runner image: windows-2025 (VS 2022) | windows-latest (VS 2026, CUDA не собирается)"
+        type: string
+        default: "windows-2025"
       cuda_version:
         description: "CUDA toolkit: 13.3.1 (latest available) | 13.2.0 | 12.9.2 | 12.8.0"
         type: string
@@ -21,7 +25,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 300
     env:
       CUDA_VERSION: ${{ inputs.cuda_version }}
@@ -67,8 +71,9 @@ jobs:
           cuda: ${{ inputs.cuda_version }}
           method: network
 
-      # windows-latest теперь несёт VS 2026 (MSVC 19.52), на котором cudafe++ падает.
-      # CUDA 13.x официально поддерживает MSVC 193x (VS 2022 17.x), поэтому собираем им.
+      # На образе windows-2025 (VS 2022) cudafe++ работает; на windows-latest теперь
+      # VS 2026 (MSVC 19.52), где CUDA 13.x падает с ACCESS_VIOLATION. CUDA 13.x
+      # официально поддерживает MSVC 193x (VS 2022 17.x), поэтому собираем им.
       - name: Configure & build (VS 2022 + CUDA)
         shell: cmd
         run: |
