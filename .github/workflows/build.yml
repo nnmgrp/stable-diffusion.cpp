@@ -4,54 +4,70 @@ on:
   workflow_dispatch:
     inputs:
       cuda_version:
-        description: "CUDA toolkit: 12.8.0 | 12.9.0 | 13.0.0 | 13.2.0"
+        description: "CUDA toolkit: 13.2.0 (latest) | 13.0.0 | 12.9.0 | 12.8.0"
         type: string
-        default: "12.8.0"
+        default: "13.2.0"
       cuda_arch:
-        description: "CMAKE_CUDA_ARCHITECTURES: 89=Ada(RTX40), 120=Blackwell(RTX50)"
+        description: "GPU archs, ';' separated: 75=Turing, 80=A100, 86=RTX30, 89=RTX40, 120=RTX50"
         type: string
-        default: "89"
+        default: "75;80;86;89;120"
 
 permissions:
   contents: read
 
+concurrency:
+  group: build-windows-cuda-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 300
     env:
       CUDA_VERSION: ${{ inputs.cuda_version }}
       CUDA_ARCH: ${{ inputs.cuda_arch }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Найти CUDA на образе
+      - name: Найти подходящую CUDA на образе
         id: cuda
         shell: pwsh
         run: |
-          $ok = $false
-          if ($env:CUDA_PATH -and (Test-Path "$env:CUDA_PATH\bin\nvcc.exe")) {
-            $v = (& "$env:CUDA_PATH\bin\nvcc.exe" --version) -join "`n"
-            Write-Host $v
-            $major = $env:CUDA_VERSION.Split('.')[0] + '.'
-            if ($v -match "release $([regex]::Escape($major))") { $ok = $true }
+          $major = ($env:CUDA_VERSION -split '\.')[0]
+          $roots = @()
+          if ($env:CUDA_PATH) { $roots += $env:CUDA_PATH }
+          $roots += Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending | ForEach-Object { $_.FullName }
+          $found = $null
+          foreach ($root in ($roots | Select-Object -Unique)) {
+            $nvcc = Join-Path $root 'bin\nvcc.exe'
+            if (-not (Test-Path $nvcc)) { continue }
+            $out = (& $nvcc --version) -join "`n"
+            if ($out -match "release\s+$([regex]::Escape($major))\.") { $found = $root; break }
           }
-          "present=$($ok.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if ($found) {
+            Write-Host "Использую предустановленную CUDA: $found"
+            "CUDA_PATH=$found" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "$found\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          } else {
+            Write-Host "CUDA $major.x не найдена — будет установлена"
+          }
+          "present=$(([bool]$found).ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Установить CUDA ${{ inputs.cuda_version }}
         if: steps.cuda.outputs.present != 'true'
-        uses: Jimver/cuda-toolkit@v0.2.24
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: ${{ inputs.cuda_version }}
           method: network
-          sub-packages: '["nvcc","cudart","cublas","cublas_dev","thrust"]'
-          use-github-cache: false
 
-      - uses: ilammy/msvc-dev-cmd@v1
+      - name: MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
@@ -61,6 +77,8 @@ jobs:
           nvcc --version
           cmake --version
           ninja --version
+          Write-Host "CUDA_PATH=$env:CUDA_PATH"
+          Write-Host "CUDA_ARCH=$env:CUDA_ARCH"
 
       - name: Configure
         shell: pwsh
@@ -68,7 +86,9 @@ jobs:
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DSD_CUDA=ON `
-            -DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH
+            -DSD_BUILD_EXAMPLES=ON `
+            -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCH" `
+            -DCMAKE_CUDA_FLAGS=--allow-unsupported-compiler
 
       - name: Build
         shell: pwsh
@@ -77,18 +97,46 @@ jobs:
       - name: Собрать дистрибутив
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item build\bin\Release\*.exe dist\
-          Copy-Item build\bin\Release\*.dll dist\ -ErrorAction SilentlyContinue
-          foreach ($pat in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
-            Copy-Item "$env:CUDA_PATH\bin\$pat" dist\ -ErrorAction SilentlyContinue
-          }
-          & dist\sd-cli.exe --version
-          Compress-Archive -Path dist\* -DestinationPath "sd-cpp-win64-cuda$($env:CUDA_VERSION)-sm$($env:CUDA_ARCH).zip"
+          Copy-Item build\bin\*.exe dist\
+          Copy-Item build\bin\*.dll dist\ -ErrorAction SilentlyContinue
 
-      - uses: actions/upload-artifact@v4
+          # Runtime-библиотеки CUDA (cudart/cublas)
+          foreach ($pat in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
+            Get-ChildItem "$env:CUDA_PATH\bin" -Filter $pat -ErrorAction SilentlyContinue |
+              Copy-Item -Destination dist\
+          }
+
+          # Runtime MSVC (чтобы exe запускался без установленного VC++ Redistributable)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products * -property installationPath
+            $redist = Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC') -Directory -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending | Select-Object -First 1
+            if ($redist) {
+              $crt = Get-ChildItem (Join-Path $redist.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if ($crt) { Copy-Item (Join-Path $crt.FullName '*.dll') dist\ }
+            }
+          }
+
+          Get-ChildItem dist | Sort-Object Name | Format-Table Name, Length
+
+          & .\dist\sd-cli.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "sd-cli.exe --version завершился с кодом $LASTEXITCODE" }
+
+          $tag = ($env:CUDA_ARCH -replace '[;,]', '-')
+          $base = "sd-cpp-win64-cuda$($env:CUDA_VERSION)-sm$tag"
+          "ARTIFACT_NAME=$base" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Compress-Archive -Path dist\* -DestinationPath "${base}.zip" -Force
+          "ZIP_PATH=${base}.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: sd-cpp-win64-cuda${{ inputs.cuda_version }}-sm${{ inputs.cuda_arch }}
-          path: sd-cpp-win64-cuda*-sm*.zip
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ env.ZIP_PATH }}
           compression-level: 0
           retention-days: 30
+          if-no-files-found: error
