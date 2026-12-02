@@ -1,7 +1,11 @@
 #ifndef __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 
+#include <fstream>
+#include <functional>
+
 #include "core/pe_cache.h"
+#include "json.hpp"
 #include "model/diffusion/qwen_image.hpp"
 
 namespace Qwen {
@@ -125,6 +129,172 @@ namespace Qwen {
         }
     };
 
+    // DetailScale-SR: one even-layer scalar template prepared offline
+    // (detailscale_sXX_f16.safetensors). Per active layer it stores
+    // k [head_dim, template_len, heads, 1] and v [head_dim, heads, template_len, 1]
+    // so they can be prepended to the projected K/V without any transposition.
+    struct QwenImage21DetailScale {
+        static const int64_t template_len = 512;
+        static const int64_t head_dim     = 128;
+        static const int64_t heads        = 32;
+
+        std::map<std::string, sd::Tensor<float>> data;
+
+        bool empty() const {
+            return data.empty();
+        }
+
+        // Loads detailscale_sXX_f16.safetensors (tensors: block_<i>.k / block_<i>.v).
+        // Values are converted to F32 here so the graph only has to cast to the
+        // attention K/V dtype.
+        bool load(const std::string& path,
+                  int64_t expected_head_dim,
+                  int64_t expected_heads,
+                  int expected_num_layers) {
+            data.clear();
+            try {
+                nlohmann::json header;
+                std::vector<uint8_t> payload;
+                if (!read_safetensors_raw(path, header, payload)) {
+                    LOG_ERROR("DetailScale: failed to read '%s'", path.c_str());
+                    return false;
+                }
+                if (!header.is_object()) {
+                    LOG_ERROR("DetailScale: '%s' has a non-object header", path.c_str());
+                    return false;
+                }
+                nlohmann::json meta =
+                    header.contains("__metadata__") ? header["__metadata__"] : nlohmann::json::object();
+                if (meta.is_object() && meta.contains("detail_scale") && meta["detail_scale"].is_string()) {
+                    LOG_INFO("DetailScale: preset scale = %s", meta["detail_scale"].get<std::string>().c_str());
+                }
+                for (const auto& [name, entry] : header.items()) {
+                    if (name == "__metadata__") {
+                        continue;
+                    }
+                    const bool is_k = name.size() > 2 && name.substr(name.size() - 2) == ".k";
+                    const bool is_v = name.size() > 2 && name.substr(name.size() - 2) == ".v";
+                    if (!is_k && !is_v) {
+                        continue;
+                    }
+                    if (!entry.is_object() || !entry.contains("dtype") || !entry["dtype"].is_string() ||
+                        !entry.contains("shape") || !entry["shape"].is_array() ||
+                        !entry.contains("data_offsets") || !entry["data_offsets"].is_array()) {
+                        LOG_ERROR("DetailScale: '%s' has an invalid tensor entry", name.c_str());
+                        data.clear();
+                        return false;
+                    }
+                    const std::string dtype = entry["dtype"].get<std::string>();
+                    const std::vector<int64_t> shape = entry["shape"].get<std::vector<int64_t>>();
+                    if (dtype != "F16" || shape.size() != 4) {
+                        LOG_ERROR("DetailScale: '%s' expects F16 rank-4 tensor", name.c_str());
+                        data.clear();
+                        return false;
+                    }
+                    std::vector<int64_t> ggml_shape = {shape[3], shape[2], shape[1], shape[0]};
+                    const std::vector<int64_t> expected =
+                        is_k ? std::vector<int64_t>{expected_head_dim, template_len, expected_heads, 1}
+                             : std::vector<int64_t>{expected_head_dim, expected_heads, template_len, 1};
+                    if (ggml_shape != expected) {
+                        LOG_ERROR("DetailScale: '%s' has GGML shape %s, expected %s", name.c_str(),
+                                  sd::tensor_shape_to_string(ggml_shape).c_str(),
+                                  sd::tensor_shape_to_string(expected).c_str());
+                        data.clear();
+                        return false;
+                    }
+                    const std::vector<uint64_t> offs = entry["data_offsets"].get<std::vector<uint64_t>>();
+                    const int64_t count = shape[0] * shape[1] * shape[2] * shape[3];
+                    if (offs.size() != 2 || offs[0] > offs[1] || offs[1] > payload.size() ||
+                        offs[1] - offs[0] != static_cast<uint64_t>(count) * sizeof(uint16_t)) {
+                        LOG_ERROR("DetailScale: '%s' has invalid data offsets", name.c_str());
+                        data.clear();
+                        return false;
+                    }
+                    sd::Tensor<float> tensor(std::move(ggml_shape));
+                    const auto* src = reinterpret_cast<const uint16_t*>(payload.data() + offs[0]);
+                    auto* dst       = tensor.data();
+                    for (int64_t i = 0; i < count; ++i) {
+                        dst[i] = ggml_fp16_to_fp32(src[i]);
+                    }
+                    data.emplace(name, std::move(tensor));
+                }
+                if (data.empty()) {
+                    LOG_ERROR("DetailScale: '%s' has no block_*.k/.v tensors", path.c_str());
+                    return false;
+                }
+                for (int i = 0; i < expected_num_layers; i += 2) {
+                    const sd::Tensor<float>* k = nullptr;
+                    const sd::Tensor<float>* v = nullptr;
+                    if (!get(i, &k, &v)) {
+                        LOG_ERROR("DetailScale: '%s' is missing required tensors for block_%d", path.c_str(), i);
+                        data.clear();
+                        return false;
+                    }
+                }
+                LOG_INFO("DetailScale: loaded %zu tensors from '%s'", data.size(), path.c_str());
+                return true;
+            } catch (const std::exception& e) {
+                LOG_ERROR("DetailScale: failed to load '%s': %s", path.c_str(), e.what());
+                data.clear();
+                return false;
+            }
+        }
+
+        const sd::Tensor<float>* find(const char* block, const char* name) const {
+            auto it = data.find(std::string(block) + "." + name);
+            return it == data.end() ? nullptr : &it->second;
+        }
+
+        // Only even layers receive template rows; odd layers see nothing.
+        // Returns pointers into the stable map storage, never into temporaries.
+        // Lookup ordered by layer so the build lambda can turn them into graph
+        // inputs without holding any pointer across graph execution.
+        bool get(int layer, const sd::Tensor<float>** k, const sd::Tensor<float>** v) const {
+            *k = nullptr;
+            *v = nullptr;
+            if (layer % 2 != 0) {
+                return false;
+            }
+            const auto block = "block_" + std::to_string(layer);
+            *k               = find(block.c_str(), "k");
+            *v               = find(block.c_str(), "v");
+            return *k != nullptr && *v != nullptr;
+        }
+
+        static bool read_safetensors_raw(const std::string& path,
+                                         nlohmann::json& header,
+                                         std::vector<uint8_t>& payload) {
+            std::ifstream file(path, std::ios::binary);
+            if (!file) {
+                return false;
+            }
+            uint64_t header_bytes = 0;
+            if (!file.read(reinterpret_cast<char*>(&header_bytes), sizeof(header_bytes))) {
+                return false;
+            }
+            if (header_bytes == 0 || header_bytes > (256ull << 20)) {
+                return false;
+            }
+            std::string text(static_cast<size_t>(header_bytes), '\0');
+            if (!file.read(text.data(), static_cast<std::streamsize>(header_bytes))) {
+                return false;
+            }
+            header = nlohmann::json::parse(text, nullptr, false);
+            if (header.is_discarded() || !header.is_object()) {
+                return false;
+            }
+            file.seekg(0, std::ios::end);
+            const auto total = static_cast<uint64_t>(file.tellg());
+            const uint64_t start = sizeof(header_bytes) + header_bytes;
+            if (total < start) {
+                return false;
+            }
+            payload.resize(static_cast<size_t>(total - start));
+            file.seekg(static_cast<std::streamoff>(start), std::ios::beg);
+            return static_cast<bool>(file.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size())));
+        }
+    };
+
     struct QwenImage21PrefixCache {
         enum class Mode {
             NONE,
@@ -178,7 +348,7 @@ namespace Qwen {
             }
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::vector<QwenImage21Segment>& segments, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::vector<QwenImage21Segment>& segments, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache, ggml_tensor* detail_k = nullptr, ggml_tensor* detail_v = nullptr) {
             int64_t heads = x->ne[0] / dim_head;
             auto project  = [&](const char* name) {
                 auto h = std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, x);
@@ -217,6 +387,33 @@ namespace Qwen {
                 }
                 return out;
             };
+            auto prepend_detail = [&](ggml_tensor* k_in, ggml_tensor* v_in) {
+                if (detail_k == nullptr || detail_v == nullptr) {
+                    return std::make_pair(k_in, v_in);
+                }
+                auto dk_input = detail_k;
+                auto dv_input = detail_v;
+                if (dk_input->type != k_in->type) {
+                    dk_input = ggml_cast(ctx->ggml_ctx, dk_input, k_in->type);
+                }
+                if (dv_input->type != v_in->type) {
+                    dv_input = ggml_cast(ctx->ggml_ctx, dv_input, v_in->type);
+                }
+                if (dk_input->ne[3] != k_in->ne[3]) {
+                    auto target_k = ggml_new_tensor_4d(ctx->ggml_ctx, dk_input->type,
+                                                       dk_input->ne[0], dk_input->ne[1], dk_input->ne[2], k_in->ne[3]);
+                    dk_input      = ggml_repeat(ctx->ggml_ctx, dk_input, target_k);
+                }
+                if (dv_input->ne[3] != v_in->ne[3]) {
+                    auto target_v = ggml_new_tensor_4d(ctx->ggml_ctx, dv_input->type,
+                                                       dv_input->ne[0], dv_input->ne[1], dv_input->ne[2], v_in->ne[3]);
+                    dv_input      = ggml_repeat(ctx->ggml_ctx, dv_input, target_v);
+                }
+                return std::make_pair(ggml_concat(ctx->ggml_ctx, dk_input, k_in, 1),
+                                      ggml_concat(ctx->ggml_ctx, dv_input, v_in, 2));
+            };
+            ggml_tensor* k_full = k;
+            ggml_tensor* v_full = v;
             ggml_tensor* result = nullptr;
             if (cache.mode == QwenImage21PrefixCache::Mode::REUSE) {
                 auto prefix_k = ctx->load_cache_tensor(cache.name + ".k");
@@ -230,15 +427,23 @@ namespace Qwen {
                 }
                 prefix_k = ggml_reshape_4d(ctx->ggml_ctx, prefix_k, dim_head, cache.prefix_length, heads, k->ne[3]);
                 prefix_v = ggml_reshape_4d(ctx->ggml_ctx, prefix_v, dim_head, heads, cache.prefix_length, v->ne[3]);
-                k        = ggml_concat(ctx->ggml_ctx, prefix_k, k, 1);
-                v        = ggml_concat(ctx->ggml_ctx, prefix_v, v, 2);
-                result   = attend(q, k, v, nullptr);
+                k_full   = ggml_concat(ctx->ggml_ctx, prefix_k, k, 1);
+                v_full   = ggml_concat(ctx->ggml_ctx, prefix_v, v, 2);
+                // Match STORE key order: [detail, prefix, target].
+                auto full = prepend_detail(k_full, v_full);
+                k_full    = full.first;
+                v_full    = full.second;
+                result    = attend(q, k_full, v_full, nullptr);
             } else {
+                auto full = prepend_detail(k, v);
+                k_full    = full.first;
+                v_full    = full.second;
+                const int64_t offset = detail_k == nullptr ? 0 : QwenImage21DetailScale::template_len;
                 for (size_t i = 0; i < segments.size(); ++i) {
                     const auto& segment = segments[i];
                     auto sq             = ggml_ext_slice(ctx, q, 1, segment.start, segment.end);
-                    auto sk             = ggml_ext_slice(ctx, k, 1, 0, segment.end);
-                    auto sv             = ggml_ext_slice(ctx, v, 2, 0, segment.end);
+                    auto sk             = ggml_ext_slice(ctx, k_full, 1, 0, segment.end + offset);
+                    auto sv             = ggml_ext_slice(ctx, v_full, 2, 0, segment.end + offset);
                     auto out            = attend(sq, sk, sv, masks[i]);
                     result              = result == nullptr ? out : ggml_concat(ctx->ggml_ctx, result, out, 1);
                 }
@@ -280,11 +485,11 @@ namespace Qwen {
             return ggml_concat(ctx, prefix, target, 1);
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, const std::vector<ggml_tensor*>& modulation, ggml_tensor* pe, const QwenImage21Layout& layout, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, const std::vector<ggml_tensor*>& modulation, ggml_tensor* pe, const QwenImage21Layout& layout, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache, ggml_tensor* detail_k = nullptr, ggml_tensor* detail_v = nullptr) {
             const int64_t prefix_length = cache.mode == QwenImage21PrefixCache::Mode::REUSE ? 0 : layout.prefix_length;
             auto h                      = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm1"])->forward(ctx, x);
             h                           = modulate(ctx, h, modulation[0], prefix_length);
-            h                           = std::dynamic_pointer_cast<QwenImage21Attention>(blocks["attn"])->forward(ctx, h, pe, layout.segments, masks, cache);
+            h                           = std::dynamic_pointer_cast<QwenImage21Attention>(blocks["attn"])->forward(ctx, h, pe, layout.segments, masks, cache, detail_k, detail_v);
             x                           = ggml_add(ctx->ggml_ctx, x, modulate(ctx, h, modulation[1], prefix_length, true));
             h                           = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm2"])->forward(ctx, x);
             h                           = modulate(ctx, h, modulation[2], prefix_length);
@@ -320,7 +525,7 @@ namespace Qwen {
             }
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* timestep, ggml_tensor* context, const std::vector<ggml_tensor*>& refs, ggml_tensor* pe, const QwenImage21Layout& layout, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* timestep, ggml_tensor* context, const std::vector<ggml_tensor*>& refs, ggml_tensor* pe, const QwenImage21Layout& layout, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache, const std::vector<ggml_tensor*>* detail_inputs = nullptr) {
             auto time = ggml_concat(ctx->ggml_ctx, timestep, ggml_ext_zeros_like(ctx, timestep), 0);
             // Runtime flow timesteps already use the [0, 1000] scale.
             time               = ggml_ext_timestep_embedding(ctx, time, 256, 10000, 1.f);
@@ -353,7 +558,13 @@ namespace Qwen {
                 layer_cache.name        = cache.name + "." + std::to_string(i);
                 layer_cache.cut_group   = "qwen_image_2_1." + layer;
                 auto block              = std::dynamic_pointer_cast<QwenImage21TransformerBlock>(blocks[layer]);
-                joint                   = block->forward(ctx, joint, mod, pe, layout, masks, layer_cache);
+                ggml_tensor* detail_k = nullptr;
+                ggml_tensor* detail_v = nullptr;
+                if (detail_inputs != nullptr && static_cast<int>(detail_inputs->size()) == config.num_layers * 2) {
+                    detail_k = (*detail_inputs)[static_cast<size_t>(i) * 2 + 0];
+                    detail_v = (*detail_inputs)[static_cast<size_t>(i) * 2 + 1];
+                }
+                joint = block->forward(ctx, joint, mod, pe, layout, masks, layer_cache, detail_k, detail_v);
                 sd::ggml_graph_cut::mark_graph_cut(joint, layer_cache.cut_group, "joint");
             }
             if (cache.mode != QwenImage21PrefixCache::Mode::REUSE) {
@@ -371,6 +582,7 @@ namespace Qwen {
         sd::PECache pe_cache_;
         QwenImage21Config config;
         QwenImage21Model model;
+        std::map<std::string, QwenImage21DetailScale> detail_scale_cache_;
         std::vector<sd::Tensor<float>> mask_data;
         ggml_type prefix_cache_type = GGML_TYPE_COUNT;
         bool prefix_cache_enabled   = true;
@@ -482,10 +694,37 @@ namespace Qwen {
                 prefix_cache_disabled = false;
                 prefix_cache_auto_f32 = false;
             }
+            const std::string detail_path = extra != nullptr ? extra->detail_scale_path : std::string();
+            QwenImage21DetailScale* detail_scale = nullptr;
+            if (!detail_path.empty()) {
+                auto it = detail_scale_cache_.find(detail_path);
+                if (it == detail_scale_cache_.end()) {
+                    QwenImage21DetailScale loaded;
+                    if (loaded.load(detail_path,
+                                    config.head_dim,
+                                    config.hidden_size / config.head_dim,
+                                    config.num_layers)) {
+                        if (detail_scale_cache_.size() >= 4) {
+                            detail_scale_cache_.clear();
+                        }
+                        it = detail_scale_cache_.emplace(detail_path, std::move(loaded)).first;
+                    } else {
+                        LOG_ERROR("Qwen Image 2.1: DetailScale preset '%s' could not be loaded; continuing without it",
+                                  detail_path.c_str());
+                    }
+                }
+                if (it != detail_scale_cache_.end()) {
+                    detail_scale = &it->second;
+                }
+            }
+            const bool detail_active = detail_scale != nullptr && !detail_scale->empty();
             QwenImage21PrefixCache cache;
             if (prefix_cache_enabled && !prefix_cache_disabled && extra != nullptr && extra->prefix_id != 0 && layout.prefix_length > 0) {
                 cache.name          = "qwen_image_2_1.prefix." + std::to_string(extra->prefix_id) +
                                       ".circular." + std::to_string(circular_x_enabled) + std::to_string(circular_y_enabled);
+                if (detail_active) {
+                    cache.name += ".detail." + std::to_string(std::hash<std::string>{}(detail_path));
+                }
                 cache.prefix_length = layout.prefix_length;
                 if (prefix_cache_type != GGML_TYPE_COUNT) {
                     cache.type = prefix_cache_type;
@@ -494,6 +733,9 @@ namespace Qwen {
                     cache.type = GGML_TYPE_F16;
                 }
                 cache.mode = has_prefix_cache(cache) ? QwenImage21PrefixCache::Mode::REUSE : QwenImage21PrefixCache::Mode::STORE;
+                LOG_DEBUG("Qwen Image 2.1: prefix %s %" PRIu64 " (%" PRId64 " tokens, %s)",
+                          cache.mode == QwenImage21PrefixCache::Mode::STORE ? "STORE" : "REUSE",
+                          extra->prefix_id, cache.prefix_length, ggml_type_name(cache.type));
             }
             bool flash_attn_used = true;
             auto run             = [&](const QwenImage21PrefixCache& active_cache) {
@@ -503,15 +745,18 @@ namespace Qwen {
                     checked_cache.flash_attn_used = &flash_attn_used;
                 }
                 const bool cached = active_cache.mode == QwenImage21PrefixCache::Mode::REUSE;
+                const int64_t detail_offset = detail_active ? QwenImage21DetailScale::template_len : 0;
                 mask_data.clear();
                 if (!cached) {
                     for (const auto& segment : layout.segments) {
                         sd::Tensor<float> mask;
                         if (segment.image_index < 0) {
-                            mask = sd::Tensor<float>::zeros({segment.end, segment.end - segment.start});
+                            const int64_t cols = segment.end - segment.start;
+                            const int64_t rows = segment.end + detail_offset;
+                            mask = sd::Tensor<float>::zeros({rows, cols});
                             for (int64_t q = segment.start; q < segment.end; ++q) {
                                 for (int64_t k = q + 1; k < segment.end; ++k) {
-                                    mask[k + segment.end * (q - segment.start)] = -INFINITY;
+                                    mask[(k + detail_offset) + rows * (q - segment.start)] = -INFINITY;
                                 }
                             }
                         }
@@ -519,7 +764,7 @@ namespace Qwen {
                     }
                 }
                 auto build = [&]() {
-                    auto graph = new_graph_custom(QWEN_IMAGE_GRAPH_SIZE * 2);
+                    auto graph = new_graph_custom(detail_active ? QWEN_IMAGE_GRAPH_SIZE * 3 : QWEN_IMAGE_GRAPH_SIZE * 2);
                     sd::PECacheKey pe_key("qwen_image_2_1.pe");
                     pe_key.add(layout.positions).add(cached).add(layout.prefix_length).add(config.axes_dim).add(config.head_dim);
                     pe_key.add(circular_x_enabled).add(circular_y_enabled);
@@ -553,9 +798,21 @@ namespace Qwen {
                             ref_inputs.push_back(make_input(ref));
                         }
                     }
+                    std::vector<ggml_tensor*> detail_inputs;
+                    if (detail_active) {
+                        detail_inputs.resize(config.num_layers * 2);
+                        for (int i = 0; i < config.num_layers; ++i) {
+                            const sd::Tensor<float>* dk = nullptr;
+                            const sd::Tensor<float>* dv = nullptr;
+                            if (detail_scale->get(i, &dk, &dv)) {
+                                detail_inputs[static_cast<size_t>(i) * 2 + 0] = make_input(*dk);
+                                detail_inputs[static_cast<size_t>(i) * 2 + 1] = make_input(*dv);
+                            }
+                        }
+                    }
                     auto ctx = get_context(graph);
                     auto out = model.forward(&ctx, make_input(x), make_input(*inputs.timesteps), cached ? nullptr : make_input(context),
-                                             ref_inputs, pe, layout, masks, checked_cache);
+                                             ref_inputs, pe, layout, masks, checked_cache, detail_active ? &detail_inputs : nullptr);
                     if (!flash_attn_used) {
                         return static_cast<ggml_cgraph*>(nullptr);
                     }

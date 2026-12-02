@@ -45,6 +45,7 @@ namespace sd::dgl::models {
         Rope::RefRoPEAnchor ref_rope_anchor = Rope::RefRoPEAnchor::MODEL_DEFAULT;
         bool force_ref_timestep_zero        = false;
         std::function<PredictionParameters(PredictionParameters)> transform;
+        std::string qwen_detail_scale_path;
     };
 
     struct DiffusionPredictionStep {

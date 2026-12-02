@@ -63,6 +63,8 @@ struct QwenImage21DiffusionExtra {
     const sd::Tensor<int32_t>* image_slots = nullptr;
     // Nonzero IDs identify immutable prefix inputs within one sampling run.
     uint64_t prefix_id = 0;
+    // Optional DetailScale-SR KV preset; empty keeps upstream behaviour.
+    std::string detail_scale_path;
 };
 
 struct WanDiffusionExtra {

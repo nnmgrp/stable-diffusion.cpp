@@ -214,10 +214,14 @@ namespace sd::api {
                                                                                                                                                                          : method == DDIM_TRAILING_SAMPLE_METHOD                        ? SIMPLE_SCHEDULER
                                                                                                                                                                                                                                         : definition.sampling.default_scheduler;
         }
-        const auto predictor_options = arguments({{"prediction", settings.prediction == PREDICTION_COUNT ? "auto" : sd_prediction_name(settings.prediction)},
-                                                  {"guidance", image.sample_params.guidance.distilled_guidance},
-                                                  {"circular_x", image.circular_x},
-                                                  {"circular_y", image.circular_y}});
+        auto predictor_values = nlohmann::json{{"prediction", settings.prediction == PREDICTION_COUNT ? "auto" : sd_prediction_name(settings.prediction)},
+                                               {"guidance", image.sample_params.guidance.distilled_guidance},
+                                               {"circular_x", image.circular_x},
+                                               {"circular_y", image.circular_y},
+                                               {"qwen_detail_scale_path", image.qwen_detail_scale_path ? image.qwen_detail_scale_path : ""}};
+        const auto predictor_options = arguments(predictor_values);
+        predictor_values["qwen_detail_scale_path"] = image.qwen_negative_detail_scale_path ? image.qwen_negative_detail_scale_path : "";
+        const auto negative_predictor_options = arguments(predictor_values);
         const double eta             = std::isfinite(image.sample_params.eta) ? image.sample_params.eta : definition.version == VERSION_HIDREAM_O1                                                                                                                                                                                        ? 8.0
                                                                                                       : method == EULER_A_SAMPLE_METHOD || method == DPMPP2S_A_SAMPLE_METHOD || method == ER_SDE_SAMPLE_METHOD || method == EULER_A_CFG_PP_SAMPLE_METHOD || method == DPMPP2M_SDE_SAMPLE_METHOD || method == DPMPP2M_SDE_BT_SAMPLE_METHOD ? 1.0
                                                                                                                                                                                                                                                                                                                                           : 0.0;
@@ -283,7 +287,7 @@ namespace sd::api {
                                                   {"predictor_options", predictor_options},
                                                   {"predictor_core", predictor_options},
                                                   {"reference_predictor_options", ""},
-                                                  {"negative_predictor_options", predictor_options},
+                                                  {"negative_predictor_options", negative_predictor_options},
                                                   {"guidance_options", arguments(guidance_options)},
                                                   {"guidance_core", arguments(guidance_options)},
                                                   {"guidance_function", use_apg ? "apg" : "cfg"},

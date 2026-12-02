@@ -143,6 +143,7 @@ namespace sd::dgl {
                                          : ref_rope_anchor == "text_start" ? Rope::RefRoPEAnchor::TEXT_START
                                                                            : Rope::RefRoPEAnchor::MODEL_DEFAULT;
         output.options.guidance        = float(get_number(args, "guidance"));
+        output.options.qwen_detail_scale_path = get_string(args, "qwen_detail_scale_path");
         bind_predictor_options(output, args);
         const auto& condition = args.at("condition").fields;
         if (const auto controls = condition.find("controls"); controls != condition.end()) {

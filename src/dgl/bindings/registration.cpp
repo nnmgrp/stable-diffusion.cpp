@@ -599,6 +599,7 @@ namespace sd::dgl {
              integer("audio_length", 0, INT_MAX, 0),
              number("fps", 0.01, 100000, 24), number("video_sigma_shift", 0.001, 1000, 12), number("audio_sigma_shift", 0.001, 1000, 3),
              optional("circular_x", Kind::Boolean, false), optional("circular_y", Kind::Boolean, false),
+             optional("qwen_detail_scale_path", Kind::String, ""),
              std::move(transform), optional("transform_args", Kind::Dict)},
             {Kind::Predictor}, make_predictor);
         const std::vector<Argument> guidance_branches{

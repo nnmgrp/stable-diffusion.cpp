@@ -1075,6 +1075,16 @@ SDGenerationParams::SDGenerationParams() {
 ArgOptions SDGenerationParams::get_options() {
     ArgOptions options;
     options.string_options = {
+        {"",
+         "--qwen-detail-scale",
+         "path to a DetailScale-SR KV preset (detailscale_sXX_f16.safetensors) for Qwen Image 2.1",
+         0,
+         &qwen_detail_scale_path},
+        {"",
+         "--qwen-neg-detail-scale",
+         "path to the negative-branch DetailScale-SR KV preset for Qwen Image 2.1 (CFG > 1)",
+         0,
+         &qwen_negative_detail_scale_path},
         {"-p",
          "--prompt",
          "the prompt to render",
@@ -2040,6 +2050,8 @@ bool SDGenerationParams::from_json_str(
     load_if_exists("height", height);
     load_if_exists("batch_count", batch_count);
     load_if_exists("qwen_image_layers", qwen_image_layers);
+    load_if_exists("qwen_detail_scale_path", qwen_detail_scale_path);
+    load_if_exists("qwen_negative_detail_scale_path", qwen_negative_detail_scale_path);
     load_if_exists("video_frames", video_frames);
     load_if_exists("fps", fps);
     load_if_exists("upscale_repeats", upscale_repeats);
@@ -2535,6 +2547,10 @@ SDOptPtr SDGenerationParams::to_image_opt() {
     opt.set_int("seed", seed);
     opt.set_int("batch_count", batch_count);
     opt.set_int("qwen_image_layers", qwen_image_layers);
+    if (qwen_detail_scale_path && !qwen_detail_scale_path->empty())
+        opt.set_string("qwen_detail_scale_path", *qwen_detail_scale_path);
+    if (qwen_negative_detail_scale_path && !qwen_negative_detail_scale_path->empty())
+        opt.set_string("qwen_negative_detail_scale_path", *qwen_negative_detail_scale_path);
     opt.set_image("control_image", control_image.get());
     opt.set_float("control_strength", control_strength);
     opt.set_string("control_type", control_type);
@@ -2710,6 +2726,8 @@ std::string SDGenerationParams::to_string() const {
         << "  height: " << height << ",\n"
         << "  batch_count: " << batch_count << ",\n"
         << "  qwen_image_layers: " << qwen_image_layers << ",\n"
+        << "  qwen_detail_scale_path: \"" << qwen_detail_scale_path.value_or("") << "\",\n"
+        << "  qwen_negative_detail_scale_path: \"" << qwen_negative_detail_scale_path.value_or("") << "\",\n"
         << "  init_image_path: \"" << init_image_path << "\",\n"
         << "  end_image_path: \"" << end_image_path << "\",\n"
         << "  mask_image_path: \"" << mask_image_path << "\",\n"

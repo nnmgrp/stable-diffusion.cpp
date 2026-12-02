@@ -164,6 +164,8 @@ namespace sd {
         sd::CacheConfig cache{};
         HiresConfig hires{};
         int qwen_image_layers{};
+        const char* qwen_detail_scale_path{};
+        const char* qwen_negative_detail_scale_path{};
         bool circular_x{};
         bool circular_y{};
         enum sd_control_type_t control_type {};

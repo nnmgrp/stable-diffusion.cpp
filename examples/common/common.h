@@ -219,6 +219,8 @@ struct SDGenerationParams {
     std::optional<int> height;
     std::optional<int> batch_count;
     std::optional<int> qwen_image_layers;
+    std::optional<std::string> qwen_detail_scale_path;
+    std::optional<std::string> qwen_negative_detail_scale_path;
     std::optional<int64_t> seed;
     std::optional<float> strength;
     std::optional<float> control_strength;
